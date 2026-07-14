@@ -863,11 +863,56 @@ def build_api_kwargs(agent, api_messages: list) -> dict:
                     getattr(agent, "log_prefix", ""), exc,
                 )
 
+        route_model = agent.model
+        route_reasoning_config = agent.reasoning_config
+        if is_codex_backend:
+            try:
+                from agent.openai_smart_routing import (
+                    clear_codex_reasoning_on_route_change,
+                    resolve_openai_smart_route,
+                )
+
+                route_decision = resolve_openai_smart_route(
+                    agent,
+                    _msgs_for_codex,
+                    is_codex_backend=is_codex_backend,
+                )
+                agent._last_openai_smart_route = route_decision.to_dict()
+                if route_decision.enabled:
+                    route_model = route_decision.model
+                    route_reasoning_config = route_decision.reasoning_config
+                    reset_stats = clear_codex_reasoning_on_route_change(
+                        _msgs_for_codex,
+                        route_decision,
+                    )
+                    logger.info(
+                        "OpenAI smart routing selected %s/%s for latest user turn "
+                        "(%s, pinned=%s, changed=%s, reasoning_items_cleared=%s)",
+                        route_decision.route,
+                        route_decision.model,
+                        route_decision.reason,
+                        route_decision.pinned,
+                        route_decision.route_changed,
+                        reset_stats["items"],
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "%s⚠️ OpenAI smart routing failed; using configured model %s: %s",
+                    getattr(agent, "log_prefix", ""), agent.model, exc,
+                )
+                agent._last_openai_smart_route = {
+                    "enabled": False,
+                    "route": "disabled",
+                    "model": agent.model,
+                    "reasoning_config": agent.reasoning_config,
+                    "reason": f"routing_exception:{exc}",
+                }
+
         return _ct.build_kwargs(
-            model=agent.model,
+            model=route_model,
             messages=_msgs_for_codex,
             tools=tools_for_api,
-            reasoning_config=agent.reasoning_config,
+            reasoning_config=route_reasoning_config,
             session_id=getattr(agent, "session_id", None),
             max_tokens=agent.max_tokens,
             timeout=agent._resolved_api_call_timeout(),

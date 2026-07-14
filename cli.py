@@ -4546,23 +4546,44 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         idle = max(0.0, time.time() - last_finished_at)
         return f"✓ {format_duration_compact(idle)}"
 
+    def _smart_routing_model_display(self, agent=None) -> tuple[str, str]:
+        """Return the effective model plus a truthful routing-state label."""
+        agent = agent or getattr(self, "agent", None)
+        base_model = getattr(agent, "model", None) or self.model or "unknown"
+        routing_cfg = self.config.get("openai_smart_routing", {}) or {}
+        routing_enabled = bool(
+            isinstance(routing_cfg, dict)
+            and routing_cfg.get("enabled")
+            and (getattr(agent, "provider", None) or self.provider) == "openai-codex"
+        )
+        try:
+            from agent.openai_smart_routing import effective_model_display
+
+            return effective_model_display(
+                agent,
+                base_model,
+                routing_enabled=routing_enabled,
+            )
+        except Exception:
+            return str(base_model), "base"
+
     def _get_status_bar_snapshot(self) -> Dict[str, Any]:
-        # Prefer the agent's model name — it updates on fallback.
-        # self.model reflects the originally configured model and never
-        # changes mid-session, so the TUI would show a stale name after
-        # _try_activate_fallback() switches provider/model.
+        # Prefer the effective smart-routed model when available. Before the
+        # first request, show the actual Sol base model as awaiting routing.
         agent = getattr(self, "agent", None)
-        model_name = (getattr(agent, "model", None) or self.model or "unknown")
+        model_name, model_state = self._smart_routing_model_display(agent)
         model_short = model_name.split("/")[-1] if "/" in model_name else model_name
         if model_short.endswith(".gguf"):
             model_short = model_short[:-5]
-        if len(model_short) > 26:
-            model_short = f"{model_short[:23]}..."
+        model_display = f"{model_short} [{model_state}]"
+        if len(model_display) > 42:
+            model_display = f"{model_display[:39]}..."
 
         elapsed_seconds = max(0.0, (datetime.now() - self.session_start).total_seconds())
         snapshot = {
             "model_name": model_name,
-            "model_short": model_short,
+            "model_short": model_display,
+            "model_state": model_state,
             "duration": format_duration_compact(elapsed_seconds),
             "prompt_elapsed": self._format_prompt_elapsed(
                 getattr(self, "_prompt_start_time", None),
@@ -6505,10 +6526,13 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             tool_count = len(tools) if tools else 0
             tool_status = f"{tool_count} tools"
 
-        # Format model name (shorten if needed)
-        model_short = self.model.split("/")[-1] if "/" in self.model else self.model
-        if len(model_short) > 30:
-            model_short = model_short[:27] + "..."
+        # Show the actual Sol base before the first route, then the effective
+        # routed model on subsequent status renders.
+        model_name, model_state = self._smart_routing_model_display()
+        model_short = model_name.split("/")[-1] if "/" in model_name else model_name
+        model_short = f"{model_short} [{model_state}]"
+        if len(model_short) > 48:
+            model_short = model_short[:45] + "..."
 
         # Get API status indicator
         if self.api_key:
@@ -6572,7 +6596,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         agent = getattr(self, "agent", None)
         total_tokens = getattr(agent, "session_total_tokens", 0) or 0
         provider = getattr(self, "provider", None) or "unknown"
-        model = getattr(self, "model", None) or "(unknown)"
+        model, model_state = self._smart_routing_model_display(agent)
         is_running = bool(getattr(self, "_agent_running", False))
 
         lines = [
@@ -6584,12 +6608,28 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         if title:
             lines.append(f"Title: {title}")
         lines.extend([
-            f"Model: {model} ({provider})",
+            f"Model: {model} [{model_state}] ({provider})",
             f"Created: {created_at.strftime('%Y-%m-%d %H:%M')}",
             f"Last Activity: {updated_at.strftime('%Y-%m-%d %H:%M')}",
             f"Tokens: {total_tokens:,}",
             f"Agent Running: {'Yes' if is_running else 'No'}",
         ])
+
+        routed_usage = getattr(agent, "session_routed_model_usage", None)
+        if isinstance(routed_usage, dict) and routed_usage:
+            lines.extend(["", "Cache by routed model:"])
+            for routed_model, usage in sorted(routed_usage.items()):
+                if not isinstance(usage, dict):
+                    continue
+                cache_tokens = int(usage.get("cache_read_tokens") or 0)
+                prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                calls = int(usage.get("api_calls") or 0)
+                cache_pct = (100 * cache_tokens / prompt_tokens) if prompt_tokens else 0
+                route = usage.get("route") or "base"
+                lines.append(
+                    f"  {routed_model} ({route}): {cache_tokens:,}/{prompt_tokens:,} "
+                    f"cache tokens ({cache_pct:.0f}%), {calls} call(s)"
+                )
         self._console_print("\n".join(lines), highlight=False, markup=False)
     
     def _fast_command_available(self) -> bool:

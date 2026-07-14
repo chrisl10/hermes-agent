@@ -2132,14 +2132,28 @@ def run_conversation(
                     agent.context_compressor.update_from_response({})
 
                 if hasattr(response, 'usage') and response.usage:
+                    # Smart routing intentionally leaves agent.model as the base
+                    # fallback model. Resolve the effective request model here so
+                    # context metadata, logs, costs, and cache accounting are not
+                    # incorrectly attributed to that base.
+                    _usage_model = agent.model
+                    try:
+                        from agent.openai_smart_routing import effective_routed_model
+
+                        _usage_model, _usage_route = effective_routed_model(
+                            agent, agent.model
+                        )
+                    except Exception:  # pragma: no cover - fail-open observability
+                        _usage_route = "base"
+
                     # Cache discovered context length after successful call.
                     # Only persist limits confirmed by the provider (parsed
                     # from the error message), not guessed probe tiers.
                     if getattr(agent.context_compressor, "_context_probed", False):
                         ctx = agent.context_compressor.context_length
                         if getattr(agent.context_compressor, "_context_probe_persistable", False):
-                            save_context_length(agent.model, agent.base_url, ctx)
-                            agent._safe_print(f"{agent.log_prefix}💾 Cached context length: {ctx:,} tokens for {agent.model}")
+                            save_context_length(_usage_model, agent.base_url, ctx)
+                            agent._safe_print(f"{agent.log_prefix}💾 Cached context length: {ctx:,} tokens for {_usage_model}")
                         agent.context_compressor._context_probed = False
                         agent.context_compressor._context_probe_persistable = False
 
@@ -2152,14 +2166,24 @@ def run_conversation(
                     agent.session_cache_read_tokens += canonical_usage.cache_read_tokens
                     agent.session_cache_write_tokens += canonical_usage.cache_write_tokens
                     agent.session_reasoning_tokens += canonical_usage.reasoning_tokens
+                    try:
+                        from agent.openai_smart_routing import record_routed_model_usage
+
+                        record_routed_model_usage(agent, canonical_usage)
+                    except Exception as _route_usage_exc:  # pragma: no cover - observability only
+                        logger.debug(
+                            "Smart-route model usage accounting failed: %s",
+                            _route_usage_exc,
+                        )
 
                     # Log API call details for debugging/observability
                     _cache_pct = ""
                     if canonical_usage.cache_read_tokens and prompt_tokens:
                         _cache_pct = f" cache={canonical_usage.cache_read_tokens}/{prompt_tokens} ({100*canonical_usage.cache_read_tokens/prompt_tokens:.0f}%)"
                     logger.info(
-                        "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s",
-                        agent.session_api_calls, agent.model, agent.provider or "unknown",
+                        "API call #%d: model=%s route=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s",
+                        agent.session_api_calls, _usage_model, _usage_route,
+                        agent.provider or "unknown",
                         prompt_tokens, completion_tokens, total_tokens,
                         api_duration, _cache_pct,
                     )
@@ -2172,7 +2196,7 @@ def run_conversation(
                     # aggregator does the full acting loop). Price the aggregator
                     # turn at its REAL model/provider, read from the MoA client's
                     # resolved aggregator slot.
-                    _agg_cost_model = agent.model
+                    _agg_cost_model = _usage_model
                     _agg_cost_provider = agent.provider
                     _agg_cost_base_url = agent.base_url
                     _agg_slot = getattr(_moa_client, "last_aggregator_slot", None) if _moa_client is not None else None

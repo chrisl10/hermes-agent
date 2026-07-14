@@ -61,15 +61,18 @@ class TestHonchoClientConfigAutoEnable:
             # No apiKey, no enabled
         }))
 
-        # Clear env var if set
+        # Clear env vars if set
         env_key = os.environ.pop("HONCHO_API_KEY", None)
+        env_base = os.environ.pop("HONCHO_BASE_URL", None)
         try:
             cfg = HonchoClientConfig.from_global_config(config_path=config_path)
             assert cfg.api_key is None
-            assert cfg.enabled is False  # No API key = not enabled
+            assert cfg.enabled is False  # No API key/base URL = not enabled
         finally:
             if env_key:
                 os.environ["HONCHO_API_KEY"] = env_key
+            if env_base:
+                os.environ["HONCHO_BASE_URL"] = env_base
 
     def test_auto_enables_with_env_var_api_key(self, tmp_path, monkeypatch):
         """When API key is in env var (not config), should auto-enable."""

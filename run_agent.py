@@ -3476,6 +3476,7 @@ class AIAgent:
         """Release all resources held by this agent instance.
 
         Cleans up subprocess resources that would otherwise become orphans:
+        - Memory providers / context engines
         - Background processes tracked in ProcessRegistry
         - Terminal sandbox environments
         - Browser daemon sessions
@@ -3486,6 +3487,17 @@ class AIAgent:
         independently guarded so a failure in one does not prevent the rest.
         """
         task_id = getattr(self, "session_id", None) or ""
+
+        # 0. Shut down memory providers before interpreter/process teardown.
+        # Honcho hybrid/context modes run daemon prefetch/sync workers; leaving
+        # those in SDK/httpx code until Python finalization can abort short-lived
+        # gateway/CLI subprocesses after the user-visible response is complete.
+        if not getattr(self, "_memory_provider_shutdown_done", False):
+            self._memory_provider_shutdown_done = True
+            try:
+                self.shutdown_memory_provider([])
+            except Exception:
+                pass
 
         # 1. Kill background processes for this task
         try:

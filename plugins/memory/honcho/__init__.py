@@ -1411,16 +1411,46 @@ class HonchoMemoryProvider(MemoryProvider):
             logger.error("Honcho tool %s failed: %s", tool_name, e)
             return tool_error(f"Honcho {tool_name} failed: {e}")
 
+    def _shutdown_join_timeout(self) -> float:
+        """Return a bounded wait long enough for Honcho/httpx calls to exit.
+
+        Honcho hybrid/context modes may have daemon prefetch threads in the SDK
+        HTTP stack after the final response is produced.  If the interpreter
+        tears down while those threads are still in C/httpx code, short-lived
+        Hermes subprocesses can abort with SIGABRT.  Prefer a bounded graceful
+        wait over leaving live daemon work at process finalization.
+        """
+        timeout = self._config.timeout if self._config and self._config.timeout else 30.0
+        try:
+            timeout = float(timeout)
+        except (TypeError, ValueError):
+            timeout = 30.0
+        return max(10.0, min((timeout * 3.0) + 5.0, 120.0))
+
     def shutdown(self) -> None:
-        for t in (self._prefetch_thread, self._sync_thread):
+        join_timeout = self._shutdown_join_timeout()
+
+        # Let startup, dialectic prefetch, and async message writes finish before
+        # interpreter teardown. These are daemon threads by design for gateway
+        # responsiveness, but process-exit teardown must be deterministic.
+        for t in (self._init_thread, self._prefetch_thread, self._sync_thread):
             if t and t.is_alive():
-                t.join(timeout=5.0)
-        # Flush any remaining messages
+                t.join(timeout=join_timeout)
+
+        # Flush pending messages and stop HonchoSessionManager background work.
         if self._manager and not (self._init_thread and self._init_thread.is_alive() and not self._session_initialized):
             try:
-                self._manager.flush_all()
+                self._manager.shutdown()
             except Exception:
                 pass
+
+        # Close SDK-owned httpx clients after worker threads have had a chance to
+        # exit. This avoids leaving network transports alive during Python finalization.
+        try:
+            from plugins.memory.honcho.client import close_honcho_client
+            close_honcho_client()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

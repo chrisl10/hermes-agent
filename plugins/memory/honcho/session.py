@@ -116,6 +116,8 @@ class HonchoSessionManager:
         # one source of truth; see __init__.py _do_session_init for the prewarm.
         self._context_cache: dict[str, dict] = {}
         self._prefetch_cache_lock = threading.Lock()
+        self._context_threads: list[threading.Thread] = []
+        self._shutdown_requested = False
         self._dialectic_reasoning_level: str = (
             config.dialectic_reasoning_level if config else "low"
         )
@@ -545,8 +547,23 @@ class HonchoSessionManager:
                 except queue.Empty:
                     break
 
+    def join_context_threads(self, timeout: float = 10.0) -> None:
+        """Request context-prefetch shutdown and join tracked worker threads."""
+        self._shutdown_requested = True
+
+        with self._prefetch_cache_lock:
+            context_threads = list(self._context_threads)
+            self._context_threads.clear()
+
+        current = threading.current_thread()
+        for thread in context_threads:
+            if thread is not current and thread.is_alive():
+                thread.join(timeout=timeout)
+
     def shutdown(self) -> None:
-        """Gracefully shut down the async writer thread."""
+        """Gracefully shut down background Honcho worker threads."""
+        self.join_context_threads(timeout=10.0)
+
         if self._async_queue is not None and self._async_thread is not None:
             self.flush_all()
             self._async_queue.put(_ASYNC_SHUTDOWN)
@@ -670,12 +687,20 @@ class HonchoSessionManager:
         Non-blocking. Consumed next turn via pop_context_result(). This avoids
         a synchronous HTTP round-trip blocking every response.
         """
+        if self._shutdown_requested:
+            return
+
         def _run():
+            if self._shutdown_requested:
+                return
             result = self.get_prefetch_context(session_key, user_message)
-            if result:
+            if result and not self._shutdown_requested:
                 self.set_context_result(session_key, result)
 
         t = threading.Thread(target=_run, name="honcho-context-prefetch", daemon=True)
+        with self._prefetch_cache_lock:
+            self._context_threads = [thr for thr in self._context_threads if thr.is_alive()]
+            self._context_threads.append(t)
         t.start()
 
     def set_context_result(self, session_key: str, result: dict[str, str]) -> None:

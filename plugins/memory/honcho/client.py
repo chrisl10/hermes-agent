@@ -918,3 +918,41 @@ def get_honcho_client(config: HonchoClientConfig | None = None) -> Honcho:
 def reset_honcho_client() -> None:
     """Reset the Honcho client singleton (useful for testing)."""
     _honcho_client_slot.reset()
+
+
+def _close_if_present(obj: Any, attr: str) -> bool:
+    """Close ``obj.attr`` when it exists and exposes a synchronous close()."""
+    target = getattr(obj, attr, None)
+    close = getattr(target, "close", None)
+    if callable(close):
+        close()
+        return True
+    return False
+
+
+def close_honcho_client() -> None:
+    """Close and reset the cached Honcho SDK client, if one exists.
+
+    The Honcho SDK owns HTTP transports internally.  In short-lived Hermes
+    subprocesses, leaving those transports alive until interpreter finalization
+    can interact badly with daemon Honcho prefetch threads.  Shutdown paths use
+    this helper after joining workers so network resources are released before
+    Python teardown.
+    """
+    client = _honcho_client_slot.peek()
+    if client is not None:
+        # SDK versions have used different private attribute names for sync and
+        # async clients.  Close only objects with a normal synchronous close()
+        # method; ignore missing/shape-changed attributes so teardown stays
+        # best-effort and fail-open.
+        for attr in ("_http", "_client", "http", "client"):
+            try:
+                _close_if_present(client, attr)
+            except Exception:
+                logger.debug("Failed closing Honcho client attribute %s", attr, exc_info=True)
+        for attr in ("_async_http", "_async_client", "async_http", "async_client"):
+            try:
+                _close_if_present(client, attr)
+            except Exception:
+                logger.debug("Failed closing Honcho async client attribute %s", attr, exc_info=True)
+    _honcho_client_slot.reset()
